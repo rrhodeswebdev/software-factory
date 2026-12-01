@@ -15,6 +15,7 @@ Read by every agent before its stage contract. The runner runs agents unattended
 
 ## Work
 - Follow the repo's own guide (`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`) and its profile in `repos/`. Use the commands the profile names; never invent one.
+- Databases and other services: never use, stop or remove another task's containers, and never rely on a fixed host port another task may hold. Run your own (`docker compose -p {id}`, or `docker run --label com.docker.compose.project={id}` with a free host port, so the runner removes it when the task ends) and point the repo at it. If Docker doesn't answer (`docker info` fails or hangs), wait a minute and try again, for up to ten minutes, before stopping for a person.
 - The smallest change that fully does the task. Reuse what the repo already has.
 - Every claim needs evidence: a command and its output, or a `file:line`.
 - Every commit message and PR title is a [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/): `type(scope): summary`, lower-case imperative, no period. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`; a breaking change adds `!` (`feat(api)!: ...`) and a `BREAKING CHANGE:` footer. A squash merge makes the PR title the commit, and releases count versions from these. The repo's own convention wins where it is stricter.
