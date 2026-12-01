@@ -101,10 +101,14 @@ class DriveTest(Base):
         self.assertEqual(F.drive(self.t, run), "done")  # 03 ran 4 times: one real retry, two rebases
         self.assertEqual(calls.count("03_build"), 4)
         run, _ = self.fake({**{s: ["pass"] * 9 for s in F.STAGES},
-                            "06_approve": ["fail: retry 03 - PR #5 is CONFLICTING with main"] * 9})
+                            "06_approve": ["fail: retry 03 - rebase on main: conflicts in a.ts"] * 9})
         for s in F.STAGES:
             (self.t / s / "check.md").unlink(missing_ok=True)
         self.assertTrue(F.drive(self.t, run).startswith("fail: human - "))
+
+    def test_only_base_moves_count_as_rebases(self):
+        self.assertTrue(F.BASE_MOVED.match("fail: retry 04 - branch updated; recheck CI"))
+        self.assertFalse(F.BASE_MOVED.match("fail: retry 03 - test: expected 409 Conflict, got 200"))
 
     def test_triage_reject(self):
         run, _ = self.fake({"01_triage": ["reject - already done at a.py:3"]})

@@ -36,7 +36,7 @@ DEFAULT_PANEL = ["code", "tests", "security"]  # when the orchestrator's panel.m
 MAX_AGENTS = int(os.environ.get("FACTORY_AGENTS", "4"))
 MAX_TRIES = 3            # runs of one stage per drive before a person is asked
 # Retries because the base moved (other tasks merged first) aren't this task failing: they don't use up MAX_TRIES.
-BASE_MOVED = re.compile(r"fail: retry \d\d - (rebase on|branch updated|head changed|.*\bconflict)", re.I)
+BASE_MOVED = re.compile(r"fail: retry \d\d - (rebase on|branch updated|head changed)\b")
 TIMEOUT = 60 * 60        # seconds one agent may take
 # Unattended: no permission prompts, so _shared/rules.md, the guard below and the checks are the safety.
 # User-level settings, plugins and MCP servers stay out so only the factory's own agents and skills apply.

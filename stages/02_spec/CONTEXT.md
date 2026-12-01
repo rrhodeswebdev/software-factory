@@ -14,7 +14,7 @@ Agent: `factory-spec`. Paths are from the factory root.
 Do NOT load: other tasks, files the triage didn't point to unless the spec needs them.
 
 ## Process
-1. Read `history.md` and `triage.md`. Apply any person's feedback; on a retry, close the gap the builder named and change nothing else.
+1. Read `history.md` and `triage.md`. If triage split the task, spec only part 1 as `triage.md` scopes it, whatever `issue.md` still says; the other parts are their own issues. Apply any person's feedback; on a retry, close the gap the builder named and change nothing else.
 2. Read the code the task touches: the entry points, the helpers it should reuse, the existing tests next to it.
 3. Write `spec.md`:
    - **Goal**: one sentence.
