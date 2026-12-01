@@ -35,6 +35,8 @@ LENSES = ROOT / "stages/05_review/lenses"
 DEFAULT_PANEL = ["code", "tests", "security"]  # when the orchestrator's panel.md names nothing usable
 MAX_AGENTS = int(os.environ.get("FACTORY_AGENTS", "4"))
 MAX_TRIES = 3            # runs of one stage per drive before a person is asked
+# Retries because the base moved (other tasks merged first) aren't this task failing: they don't use up MAX_TRIES.
+BASE_MOVED = re.compile(r"fail: retry \d\d - (rebase on|branch updated|head changed|.*\bconflict)", re.I)
 TIMEOUT = 60 * 60        # seconds one agent may take
 # Unattended: no permission prompts, so _shared/rules.md, the guard below and the checks are the safety.
 # User-level settings, plugins and MCP servers stay out so only the factory's own agents and skills apply.
@@ -285,7 +287,7 @@ def review(t, attempt):
 
 def drive(t, run=run_stage):
     """Run stages from the first without a pass until the last passes or one stops for a person."""
-    tries, last = {}, {}
+    tries, last, rebases = {}, {}, 0
     order = stages(t)
     i = next((n for n, s in enumerate(order) if not verdict(t, s).startswith("pass")), len(order))
     while i < len(order):
@@ -300,6 +302,10 @@ def drive(t, run=run_stage):
             i += 1
         elif v.startswith("fail: retry"):
             j = back_to(v, i, order)
+            if BASE_MOVED.match(v) and rebases < MAX_TRIES:  # bounded, so a rebase that never sticks still stops
+                rebases += 1
+                for later in order[j:i + 1]:
+                    tries[later] = max(0, tries.get(later, 0) - 1)
             for later in order[j:i + 1]:  # everything from j on runs again, also after a restart
                 (t / later / "check.md").unlink(missing_ok=True)
             i = j
@@ -353,11 +359,13 @@ def worktree(t):
     if wt.exists():
         return wt
     repo = ROOT.parent / m["dir"]
-    sh("git", "-C", repo, "fetch", "origin")
-    pushed = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", f"origin/{m['branch']}"],
-                            capture_output=True).returncode == 0
-    TREES.mkdir(exist_ok=True)
-    sh("git", "-C", repo, "worktree", "add", "-B", m["branch"], wt, f"origin/{m['branch'] if pushed else profile(m['dir'])['base']}")
+    with lock(LOCKS / f"git-{m['dir']}.lock", wait=True):  # tasks starting together collide on git's own locks
+        sh("git", "-C", repo, "fetch", "origin")
+        pushed = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", f"origin/{m['branch']}"],
+                                capture_output=True).returncode == 0
+        TREES.mkdir(exist_ok=True)
+        sh("git", "-C", repo, "worktree", "add", "-B", m["branch"], wt,
+           f"origin/{m['branch'] if pushed else profile(m['dir'])['base']}")
     return wt
 
 
@@ -367,6 +375,14 @@ def remove_worktree(t):
         subprocess.run(["git", "-C", ROOT.parent / m["dir"], "worktree", "remove", "--force", TREES / t.name],
                        capture_output=True)
         subprocess.run(["git", "-C", ROOT.parent / m["dir"], "branch", "-D", m["branch"]], capture_output=True)
+    # Compose names a worktree's containers after its folder, the task id; left running they hold ports others need.
+    try:
+        ids = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={t.name}"],
+                             capture_output=True, text=True, timeout=60).stdout.split()
+        if ids:
+            subprocess.run(["docker", "rm", "-f", "-v", *ids], capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):  # no Docker, or it's hung: cleanup is best effort
+        pass
 
 
 def snapshot(t):
@@ -533,7 +549,8 @@ def release(dir_, version=None):
     p, repo = profile(dir_), ROOT.parent / dir_
     if p["release"] == "none":
         raise ValueError(f"repos/{dir_}.md has no release_branch; the factory can't release this repo")
-    sh("git", "-C", repo, "fetch", "--tags", "origin")
+    with lock(LOCKS / f"git-{dir_}.lock", wait=True):
+        sh("git", "-C", repo, "fetch", "--tags", "origin")
     source = sh("git", "-C", repo, "rev-parse", f"origin/{p['base']}").strip()
     messages = [m.strip() for m in sh("git", "-C", repo, "log", "--no-merges", "--format=%B%x00",
                                       f"origin/{p['release']}..{source}").split("\0") if m.strip()]
