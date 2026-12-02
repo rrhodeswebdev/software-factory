@@ -125,6 +125,16 @@ class DriveTest(Base):
         self.assertEqual(F.drive(self.t, run, rebase=lambda t: False), "done")
         self.assertEqual(calls.count("03_build"), 2)  # git couldn't: the builder rebases
 
+    def test_a_release_never_rebases_alone(self):
+        t = self.t
+        (t / "TASK.md").write_text((t / "TASK.md").read_text().replace("base: main\n", "base: main\nkind: release\n"))
+        script = {s: ["pass"] * 9 for s in F.RELEASE_STAGES}
+        script["06_approve"] = ["fail: retry 03 - rebase on main: main moved", "pass"]
+        run, calls = self.fake(script)
+        tried = []
+        self.assertEqual(F.drive(t, run, rebase=lambda t: tried.append(t) or True), "done")
+        self.assertEqual((tried, calls.count("03_build")), ([], 2))
+
 
     def test_triage_reject(self):
         run, _ = self.fake({"01_triage": ["reject - already done at a.py:3"]})
@@ -250,6 +260,8 @@ class RebaseAloneTest(Base):
         git(other, "commit", "-qm", "base")
         git(other, "push", "-q", "origin", "HEAD:main")
         F.sh("git", "clone", "-q", "-b", "main", self.origin, self.wt)
+        for k, v in (("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")):
+            F.sh("git", "-C", self.wt, "config", k, v)  # rebase_alone's own git calls need an identity
         git(self.wt, "checkout", "-qb", "factory/7-a")
         (self.wt / "b.txt").write_text("task\n")
         git(self.wt, "add", ".")

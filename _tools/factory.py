@@ -305,7 +305,7 @@ def drive(t, run=run_stage, rebase=None):
             j = back_to(v, i, order)
             if BASE_MOVED.match(v) and rebases < MAX_TRIES:  # bounded, so a rebase that never sticks still stops
                 rebases += 1
-                if order[j] == "03_build" and "04_preflight" in order[j:i] and (rebase or rebase_alone)(t):
+                if order is STAGES and order[j] == "03_build" and i > j + 1 and (rebase or rebase_alone)(t):  # never a release: its head must keep main's commits
                     j = order.index("04_preflight")  # git rebased it alone: no builder run, preflight proves the new head
                 for later in order[j:i + 1]:
                     tries[later] = max(0, tries.get(later, 0) - 1)
