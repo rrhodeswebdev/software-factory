@@ -598,7 +598,7 @@ def main(argv):
     task_ok = bool(args) and (TASKS / args[0] / "TASK.md").exists()
     if cmd in ("pull", "watch") and sys.platform == "darwin":
         # An idle-sleeping Mac freezes Docker's VM under running agents; stay awake until this process exits.
-        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], start_new_session=True)  # Ctrl+C on the runner mustn't end it early
     if cmd == "new" and len(args) >= 2:
         print(new(args[0], args[1], " ".join(args[2:])))
     elif cmd == "release" and args:
