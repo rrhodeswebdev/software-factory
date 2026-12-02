@@ -12,6 +12,7 @@ Each stage runs as a fresh headless Claude Code process, as that stage's agent i
 
 <dir> is a repo folder beside the factory with a profile in repos/; <task> is a folder in tasks/, e.g. myapp-42.
 Standard library only. FACTORY_AGENTS sets how many agents run at once (default 4).
+On macOS, pull and watch keep the Mac from idle-sleeping (caffeinate) until they exit.
 """
 import concurrent.futures as cf
 import datetime
@@ -595,6 +596,9 @@ def status():
 def main(argv):
     cmd, *args = argv or ["status"]
     task_ok = bool(args) and (TASKS / args[0] / "TASK.md").exists()
+    if cmd in ("pull", "watch") and sys.platform == "darwin":
+        # An idle-sleeping Mac freezes Docker's VM under running agents; stay awake until this process exits.
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
     if cmd == "new" and len(args) >= 2:
         print(new(args[0], args[1], " ".join(args[2:])))
     elif cmd == "release" and args:
