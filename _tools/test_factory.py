@@ -46,6 +46,21 @@ class StateTest(Base):
     def test_meta_keeps_colons_in_title(self):
         self.assertEqual(F.meta(self.t)["title"], "A: b")
 
+    def test_feedback_past_a_stop_resumes_there(self):
+        with mock.patch.object(F, "TASKS", self.t.parent):
+            for s in ("01_triage", "02_spec"):
+                self.check(s, "pass")
+            self.check("03_build", "fail: human - main's bug, not this PR")
+            self.check("04_preflight", "fail: human - an older stop")
+            F.feedback(self.t.name, "04_preflight", "accept main's bug")
+            self.assertEqual(F.state(self.t), ("todo", "04_preflight", ""))
+            self.assertTrue(F.verdict(self.t, "03_build").startswith("pass - a person resumed"))
+            F.feedback(self.t.name, "02_spec", "rethink it")  # going back still clears from there on
+            self.assertEqual(F.state(self.t), ("todo", "02_spec", ""))
+            self.assertEqual(F.verdict(self.t, "03_build"), "")
+            with self.assertRaises(ValueError):  # can't jump past a stage that never ran
+                F.feedback(self.t.name, "05_review", "skip ahead")
+
 
 class DriveTest(Base):
     def fake(self, script):
