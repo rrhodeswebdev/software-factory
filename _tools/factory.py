@@ -286,7 +286,7 @@ def review(t, attempt):
 
 # ---- driving a task ----
 
-def drive(t, run=run_stage):
+def drive(t, run=run_stage, rebase=None):
     """Run stages from the first without a pass until the last passes or one stops for a person."""
     tries, last, rebases = {}, {}, 0
     order = stages(t)
@@ -305,6 +305,8 @@ def drive(t, run=run_stage):
             j = back_to(v, i, order)
             if BASE_MOVED.match(v) and rebases < MAX_TRIES:  # bounded, so a rebase that never sticks still stops
                 rebases += 1
+                if order[j] == "03_build" and "04_preflight" in order[j:i] and (rebase or rebase_alone)(t):
+                    j = order.index("04_preflight")  # git rebased it alone: no builder run, preflight proves the new head
                 for later in order[j:i + 1]:
                     tries[later] = max(0, tries.get(later, 0) - 1)
             for later in order[j:i + 1]:  # everything from j on runs again, also after a restart
@@ -368,6 +370,33 @@ def worktree(t):
         sh("git", "-C", repo, "worktree", "add", "-B", m["branch"], wt,
            f"origin/{m['branch'] if pushed else profile(m['dir'])['base']}")
     return wt
+
+
+def rebase_alone(t):
+    """Rebase the task's pushed branch onto its base and push it, when git needs no help.
+    False, with nothing changed, on conflicts, local changes, or a worktree that isn't the pushed head."""
+    wt, m = TREES / t.name, meta(t)
+    if not wt.exists():
+        return False
+
+    def git(*a):
+        return subprocess.run(["git", "-C", wt, *a], capture_output=True, text=True)
+    with lock(LOCKS / f"git-{m['dir']}.lock", wait=True):
+        if git("fetch", "origin").returncode:
+            return False
+    head = git("rev-parse", "HEAD").stdout.strip()
+    if git("status", "--porcelain").stdout.strip() or head != git("rev-parse", f"origin/{m['branch']}").stdout.strip():
+        return False
+    if git("rebase", f"origin/{m['base']}").returncode:
+        git("rebase", "--abort")
+        return False
+    new = git("rev-parse", "HEAD").stdout.strip()
+    if new == head or git("push", f"--force-with-lease={m['branch']}:{head}", "origin", f"HEAD:{m['branch']}").returncode:
+        git("reset", "--hard", head)
+        return False
+    log(t, f"runner rebased {m['branch']} on origin/{m['base']} with no conflicts ({head[:7]} -> {new[:7]}); "
+           f"build skipped, preflight proves the new head")
+    return True
 
 
 def remove_worktree(t):

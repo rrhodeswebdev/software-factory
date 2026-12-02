@@ -110,6 +110,22 @@ class DriveTest(Base):
         self.assertTrue(F.BASE_MOVED.match("fail: retry 04 - branch updated; recheck CI"))
         self.assertFalse(F.BASE_MOVED.match("fail: retry 03 - test: expected 409 Conflict, got 200"))
 
+    def test_a_rebase_git_does_alone_skips_build(self):
+        script = {s: ["pass"] * 9 for s in F.STAGES}
+        script["06_approve"] = ["fail: retry 03 - rebase on main: main moved", "pass"]
+        run, calls = self.fake(script)
+        self.assertEqual(F.drive(self.t, run, rebase=lambda t: True), "done")
+        self.assertEqual(calls.count("03_build"), 1)  # only the first build; the rebase went straight to preflight
+        self.assertEqual(calls.count("04_preflight"), 2)
+        for s in F.STAGES:
+            (self.t / s / "check.md").unlink(missing_ok=True)
+        script = {s: ["pass"] * 9 for s in F.STAGES}
+        script["06_approve"] = ["fail: retry 03 - rebase on main: conflicts in a.ts", "pass"]
+        run, calls = self.fake(script)
+        self.assertEqual(F.drive(self.t, run, rebase=lambda t: False), "done")
+        self.assertEqual(calls.count("03_build"), 2)  # git couldn't: the builder rebases
+
+
     def test_triage_reject(self):
         run, _ = self.fake({"01_triage": ["reject - already done at a.py:3"]})
         self.assertEqual(F.drive(self.t, run), "reject - already done at a.py:3")
@@ -209,6 +225,71 @@ class DashboardTest(Base):
             {"agent": "factory-spec", "pid": __import__("os").getpid(), "started": 0, "log": "agent.log"}))
         info = D.task_info(self.t)
         self.assertEqual((info["state"], info["agents"][0]["stage"]), ("running", "02_spec"))
+
+
+class RebaseAloneTest(Base):
+    """rebase_alone against real git: a bare origin, a task worktree, and main moving under it."""
+
+    def setUp(self):
+        super().setUp()
+        root = Path(self.tmp.name)
+        trees, locks = root / "trees", root / "locks"
+        for name, value in (("TREES", trees), ("LOCKS", locks)):
+            p = mock.patch.object(F, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.origin, self.wt, other = root / "origin.git", trees / "site-7", root / "other"
+
+        def git(cwd, *a):
+            F.sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *a, cwd=cwd)
+        self.git = git
+        F.sh("git", "init", "-q", "--bare", "-b", "main", self.origin)
+        F.sh("git", "clone", "-q", self.origin, other)
+        (other / "a.txt").write_text("one\n")
+        git(other, "add", ".")
+        git(other, "commit", "-qm", "base")
+        git(other, "push", "-q", "origin", "HEAD:main")
+        F.sh("git", "clone", "-q", "-b", "main", self.origin, self.wt)
+        git(self.wt, "checkout", "-qb", "factory/7-a")
+        (self.wt / "b.txt").write_text("task\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "task")
+        git(self.wt, "push", "-q", "origin", "HEAD:factory/7-a")
+        self.other = other
+
+    def main_moves(self, name, text):
+        (self.other / name).write_text(text)
+        self.git(self.other, "add", ".")
+        self.git(self.other, "commit", "-qm", "main moved")
+        self.git(self.other, "push", "-q", "origin", "HEAD:main")
+
+    def pushed(self):
+        return F.sh("git", "-C", self.origin, "rev-parse", "factory/7-a").strip()
+
+    def test_clean_rebase_is_pushed(self):
+        self.main_moves("c.txt", "main\n")
+        self.assertTrue(F.rebase_alone(self.t))
+        self.assertEqual(self.pushed(), F.sh("git", "-C", self.wt, "rev-parse", "HEAD").strip())
+        F.sh("git", "-C", self.wt, "merge-base", "--is-ancestor", "origin/main", "HEAD")  # raises if not rebased
+
+    def test_conflict_changes_nothing(self):
+        (self.wt / "a.txt").write_text("task's\n")
+        self.git(self.wt, "commit", "-qam", "task edits a")
+        self.git(self.wt, "push", "-q", "origin", "HEAD:factory/7-a")
+        before = self.pushed()
+        self.main_moves("a.txt", "main's\n")
+        self.assertFalse(F.rebase_alone(self.t))
+        self.assertEqual(self.pushed(), before)
+        self.assertEqual(F.sh("git", "-C", self.wt, "rev-parse", "HEAD").strip(), before)
+        self.assertEqual(F.sh("git", "-C", self.wt, "status", "--porcelain"), "")
+
+    def test_local_changes_are_left_alone(self):
+        self.main_moves("c.txt", "main\n")
+        (self.wt / "b.txt").write_text("unpushed\n")
+        before = self.pushed()
+        self.assertFalse(F.rebase_alone(self.t))
+        self.assertEqual(self.pushed(), before)
+        self.assertEqual((self.wt / "b.txt").read_text(), "unpushed\n")
 
 
 if __name__ == "__main__":
