@@ -602,12 +602,18 @@ def feedback(task, stage, notes):
     t = TASKS / task
     st, at, _ = state(t)
     stage = stage or (at if st in ("human", "todo") else "03_build")
-    with (t / "history.md").open("a") as f:
-        f.write(f"\n## Feedback from a person · {now()} · resume at {stage}\n\n{notes}\n\n")
-    (t / "rejected.md").unlink(missing_ok=True)
     order = stages(t)
     if stage not in order:
         raise ValueError(f"{task} has no stage {stage}; its stages: {', '.join(order)}")
+    before = order[:order.index(stage)]
+    if unrun := [s for s in before if not verdict(t, s)]:
+        raise ValueError(f"{task} hasn't reached {stage}: {unrun[0]} hasn't run yet")
+    with (t / "history.md").open("a") as f:
+        f.write(f"\n## Feedback from a person · {now()} · resume at {stage}\n\n{notes}\n\n")
+    (t / "rejected.md").unlink(missing_ok=True)
+    for s in before:  # resuming past a stop: the person moved on, so the stop no longer holds the task
+        if not verdict(t, s).startswith("pass"):
+            (t / s / "check.md").write_text(f"pass - a person resumed the task at {stage}, past this stop\n")
     for s in order[order.index(stage):]:
         (t / s / "check.md").unlink(missing_ok=True)
     m = meta(t)
