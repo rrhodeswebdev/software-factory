@@ -17,6 +17,7 @@ On macOS, pull and watch keep the Mac from idle-sleeping (caffeinate) until they
 import concurrent.futures as cf
 import datetime
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -93,9 +94,12 @@ def meta(t):
 
 def profile(dir_):
     text = (REPOS / f"{dir_}.md").read_text()
+    regen = field(text, "regenerate")
     return {"repo": field(text, "repo"), "base": field(text, "default_branch"),
             "release": field(text, "release_branch") or "none",
-            "head": field(text, "release_head") or "release/{version}"}
+            "head": field(text, "release_head") or "release/{version}",
+            "generated": [g for g in (field(text, "generated") or "").split() if g != "none"],
+            "regenerate": regen if regen and regen != "none" else None}
 
 
 def stages(t):
@@ -232,6 +236,8 @@ def run_stage(t, s, attempt):
     out = t / s
     out.mkdir(exist_ok=True)
     (out / "check.md").unlink(missing_ok=True)  # a stale verdict never counts for this attempt
+    if s == "02_spec":  # a new spec can make reviewed code wrong: the next review is a full round
+        (t / "05_review" / "reviewed.txt").unlink(missing_ok=True)
     if s == "05_review":
         return review(t, attempt)
     # merges in one repo go one at a time, so each approver sees the base it merges into
@@ -256,6 +262,10 @@ def review(t, attempt):
     out = t / "05_review"
     for f in out.glob("*.md"):  # last round's findings were read by the builder already
         f.unlink()
+    # "<sha> <lens>...": what the last round saw, so a seat that sat then reviews only what changed since
+    seen = out / "reviewed.txt"
+    prev = seen.read_text().split() if seen.exists() else []
+    head = subprocess.run(["git", "-C", TREES / t.name, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     err = agent(t, "05_review", "factory-orchestrator",
                 prompt(t, "05_review", attempt, "You are the orchestrator: do ## Panel only."), out / "panel.log")
     if err:
@@ -265,19 +275,27 @@ def review(t, attempt):
 
     def seat(lens):
         model = field((LENSES / f"{lens}.md").read_text(), "model")
+        delta = (f" Your lens reviewed this PR at {prev[0]} last round: a delta round."
+                 if prev and head and prev[0] != head and lens in prev[1:] else "")
         return agent(t, "05_review", "factory-reviewer",
                      prompt(t, "05_review", attempt, f"You are the `{lens}` seat: do ## Seat with "
-                            f"stages/05_review/lenses/{lens}.md and write 05_review/{lens}.md."),
+                            f"stages/05_review/lenses/{lens}.md and write 05_review/{lens}.md.{delta}"),
                      out / f"{lens}.log", model=model, tag=lens)
 
     with cf.ThreadPoolExecutor(len(panel)) as pool:
         errs = [e for e in pool.map(seat, panel) if e]
     if errs:
         return errs[0]
+    if head:
+        seen.write_text(" ".join([head, *panel]) + "\n")
+    first = {lens: first_line(out / f"{lens}.md") for lens in panel}
     if missing := [lens for lens in panel if not (out / f"{lens}.md").exists()]:
         v = f"fail: human - seats wrote no findings: {', '.join(missing)}"
-    elif blocking := [lens for lens in panel if not first_line(out / f"{lens}.md").startswith("pass")]:
+    elif blocking := [lens for lens in panel if not first[lens].startswith("pass")]:
         v = f"fail: retry 03 - blocking findings from {', '.join(blocking)} (05_review/<seat>.md)"
+    # should findings go to the builder now, not after an approver finds them; the last round leaves them to the gate
+    elif attempt < MAX_TRIES and (should := [lens for lens in panel if re.match(r"pass - [1-9]\d* should", first[lens])]):
+        v = f"fail: retry 03 - should findings from {', '.join(should)} to fix or dispute (05_review/<seat>.md)"
     else:
         v = f"pass - {', '.join(panel)}"
     (out / "check.md").write_text(v + "\n")
@@ -314,6 +332,8 @@ def drive(t, run=run_stage, rebase=None):
             i = j
         elif v.startswith("reject") and s == "01_triage":
             return reject(t, v.partition(" - ")[2] or v)
+        elif v.startswith("wait") and s == "01_triage":
+            return hold(t, v)
         else:
             return stop(t, s, v if v.startswith("fail: human") else f"fail: human - unreadable verdict: {v}")
     return finish(t)
@@ -330,6 +350,16 @@ def stop(t, s, v):
            f"or from the factory run `python3 _tools/factory.py feedback {t.name} \"<notes>\"` "
            f"(add `06_approve` and \"approved\" to have it merged) or `reject {t.name} \"<why>\"`.")
     notify(f"Needs you: {t.name} at {s}: {why}")
+    return v
+
+
+def hold(t, v):
+    """Triage found the task needs another issue first. sync() holds it until that closes, then triage runs again."""
+    m = meta(t)
+    body = json.loads(gh("issue", "view", m["issue"], "-R", m["repo"], "--json", "body"))["body"]
+    if not deps(body):  # without the line nothing holds it, and every pull would triage it again
+        return stop(t, "01_triage", f"fail: human - triage said to wait but the issue has no `Depends on:` line: {v}")
+    try_gh("issue", "edit", m["issue"], "-R", m["repo"], "--remove-label", WORKING)
     return v
 
 
@@ -373,8 +403,9 @@ def worktree(t):
 
 
 def rebase_alone(t):
-    """Rebase the task's pushed branch onto its base and push it, when git needs no help.
-    False, with nothing changed, on conflicts, local changes, or a worktree that isn't the pushed head."""
+    """Rebase the task's pushed branch onto its base and push it, when git needs no help or every conflict is in
+    a file the profile's `regenerate` command rebuilds. False, with nothing changed, on any other conflict, a
+    failed regenerate, local changes, or a worktree that isn't the pushed head."""
     wt, m = TREES / t.name, meta(t)
     if not wt.exists():
         return False
@@ -387,16 +418,45 @@ def rebase_alone(t):
     head = git("rev-parse", "HEAD").stdout.strip()
     if git("status", "--porcelain").stdout.strip() or head != git("rev-parse", f"origin/{m['branch']}").stdout.strip():
         return False
+    regen = False
     if git("rebase", f"origin/{m['base']}").returncode:
-        git("rebase", "--abort")
-        return False
+        p = profile(m["dir"])
+        regen = bool(p["generated"] and p["regenerate"]) and theirs_on_generated(git, p["generated"])
+        if not regen:
+            git("rebase", "--abort")
+            return False
+    if regen:  # the task's side of a generated file was built on the old base: build it again on the new one
+        try:
+            ok = subprocess.run(p["regenerate"], shell=True, cwd=wt, capture_output=True, timeout=900).returncode == 0
+        except subprocess.TimeoutExpired:
+            ok = False
+        git("add", "-A", "--", *p["generated"])
+        if not ok or (git("diff", "--cached", "--quiet").returncode
+                              and git("commit", "-qm", "chore: regenerate generated files after rebase").returncode):
+            git("reset", "--hard", head)
+            return False
     new = git("rev-parse", "HEAD").stdout.strip()
     if new == head or git("push", f"--force-with-lease={m['branch']}:{head}", "origin", f"HEAD:{m['branch']}").returncode:
         git("reset", "--hard", head)
         return False
-    log(t, f"runner rebased {m['branch']} on origin/{m['base']} with no conflicts ({head[:7]} -> {new[:7]}); "
+    log(t, f"runner rebased {m['branch']} on origin/{m['base']} "
+           f"{'regenerating conflicted generated files' if regen else 'with no conflicts'} ({head[:7]} -> {new[:7]}); "
            f"build skipped, preflight proves the new head")
     return True
+
+
+def theirs_on_generated(git, globs):
+    """Mid-rebase: while every conflicted file is a generated one, keep the task's side and go on.
+    False at the first conflict outside them; the caller aborts."""
+    while True:
+        files = git("diff", "--name-only", "--diff-filter=U").stdout.split()
+        if not files or not all(any(fnmatch.fnmatch(f, g) for g in globs) for f in files):
+            return False
+        # in a rebase, "theirs" is the task's commit being replayed; a side that deleted the file has none to take
+        if git("checkout", "--theirs", "--", *files).returncode or git("add", "--", *files).returncode:
+            return False
+        if not git("-c", "core.editor=true", "rebase", "--continue").returncode:
+            return True
 
 
 def remove_worktree(t):
@@ -611,6 +671,7 @@ def feedback(task, stage, notes):
     with (t / "history.md").open("a") as f:
         f.write(f"\n## Feedback from a person · {now()} · resume at {stage}\n\n{notes}\n\n")
     (t / "rejected.md").unlink(missing_ok=True)
+    (t / "05_review" / "reviewed.txt").unlink(missing_ok=True)  # after a person's word, every seat looks at all of it
     for s in before:  # resuming past a stop: the person moved on, so the stop no longer holds the task
         if not verdict(t, s).startswith("pass"):
             (t / s / "check.md").write_text(f"pass - a person resumed the task at {stage}, past this stop\n")

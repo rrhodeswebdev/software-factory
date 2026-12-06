@@ -16,8 +16,8 @@ Do NOT load: the spec, review lenses, other tasks. You check readiness, not desi
 2. Run, in order, each profile command that isn't `none`: install, format/lint auto-fix, lint check, typecheck, test, build. Record command, exit code and, on failure, the first error lines.
 3. Auto-fix only what a formatter or `--fix` linter changes on its own. Commit that as `chore: format`, push, and say so. Never hand-edit code here.
 4. Scan the diff (`git diff origin/{base}...HEAD`) for conflict markers, debug leftovers (`console.log`, `debugger`, `print(` added for debugging, `.only(`), committed secrets or `.env` files, and files unrelated to the spec. Check every commit subject on the branch (`git log --no-merges --format=%s origin/{base}..HEAD`) and the PR title are Conventional Commits; any that aren't is `fail: retry 03 - not a conventional commit: <subject>`.
-5. Check the PR: `gh pr view <PR> --json mergeable` is not `CONFLICTING`; `gh pr checks <PR> --watch --interval 30` (give up after 20 minutes) ends with every required check green.
-6. If a command fails, run it on the base too, in a throwaway checkout: `git worktree add --detach <worktree>-base origin/{base}`, run it there, then `git worktree remove --force <worktree>-base`. Failing on base too is the repo's problem, not the builder's: `fail: human`.
+5. Check the PR: `gh pr view <PR> --json mergeable` is not `CONFLICTING`; `gh pr checks <PR> --watch --interval 30` (give up after 20 minutes) ends with every required check green. A required check that failed: rerun its failed jobs once (`gh run rerun <run-id> --failed`) and watch again; red twice is red.
+6. A command that fails: follow the failing-check rule in `_shared/rules.md` (rerun, then the base). Failing on the head alone is the builder's: `fail: retry 03`. Failing the same way on the base is a known failure: name its issue in `preflight.md` and pass on the rest (`pass - <sha>; known failure on {base}: #N`).
 
 ## Outputs
 - `tasks/{id}/04_preflight/preflight.md`: the head SHA, one row per command (exit code, time), the diff scan, the CI result.
