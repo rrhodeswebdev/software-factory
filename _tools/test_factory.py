@@ -156,6 +156,16 @@ class DriveTest(Base):
         self.assertEqual(F.drive(self.t, run), "reject - already done at a.py:3")
         self.assertEqual(F.state(self.t)[0], "rejected")
 
+    def test_triage_wait_holds_until_the_dependency_closes(self):
+        run, calls = self.fake({"01_triage": ["wait - #5: needs its slots API"]})
+        with mock.patch.object(F, "gh", return_value='{"body": "Depends on: #5\\n\\nBook it."}'):
+            self.assertEqual(F.drive(self.t, run), "wait - #5: needs its slots API")
+        self.assertEqual((F.state(self.t)[:2], calls), (("todo", "01_triage"), ["01_triage"]))
+        run, _ = self.fake({"01_triage": ["wait - #5: needs its slots API"]})
+        with mock.patch.object(F, "gh", return_value='{"body": "Depends on: #4\\n\\nBook it."}'):  # not #5
+            self.assertTrue(F.drive(self.t, run).startswith("fail: human - triage said to wait"))
+        self.assertEqual(F.state(self.t)[0], "human")
+
     def test_unknown_verdict_stops(self):
         run, _ = self.fake({"01_triage": ["looks good"]})
         self.assertTrue(F.drive(self.t, run).startswith("fail: human - unreadable verdict"))
@@ -164,6 +174,82 @@ class DriveTest(Base):
         self.assertEqual(F.back_to("fail: retry 03 - x", 4), 2)
         self.assertEqual(F.back_to("fail: retry 06 - x", 2), 2)
         self.assertEqual(F.back_to("fail: retry - x", 3), 3)
+
+
+class ReviewTest(Base):
+    """review() with fake seats: should findings go back to the builder; a later round reviews only what changed."""
+
+    def setUp(self):
+        super().setUp()
+        trees = Path(self.tmp.name) / "trees"
+        self.wt = trees / self.t.name
+        self.wt.mkdir(parents=True)
+        F.sh("git", "init", "-q", self.wt)
+        self.commit()
+        F.sh("git", "update-ref", "refs/remotes/origin/main", "HEAD", cwd=self.wt)
+        p = mock.patch.object(F, "TREES", trees)
+        p.start()
+        self.addCleanup(p.stop)
+        self.prompts, self.seats = {}, {}
+
+        def agent(t, stage, name, text, log_file, model=None, tag=""):
+            if name == "factory-orchestrator":
+                (t / stage / "panel.md").write_text("- tests: new test\n")
+            else:
+                self.prompts[tag] = text
+                (t / stage / f"{tag}.md").write_text(self.seats[tag] + "\n")
+        p = mock.patch.object(F, "agent", side_effect=agent)
+        p.start()
+        self.addCleanup(p.stop)
+        (self.t / "05_review").mkdir()
+
+    def commit(self):
+        F.sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+             "commit", "-q", "--allow-empty", "-m", "x", cwd=self.wt)
+
+    def test_should_findings_go_back_once_then_the_gate_judges_them(self):
+        self.seats = {"code": "pass - 2 should", "tests": "pass"}
+        self.assertEqual(F.review(self.t, 1), "fail: retry 03 - should findings from code to fix or dispute "
+                                              "(05_review/<seat>.md)")
+        self.assertNotIn("delta", self.prompts["code"])
+        self.commit()  # the builder answered them
+        self.assertTrue(F.review(self.t, 2).startswith("fail: retry 03 - should"))
+        self.assertIn("delta round", self.prompts["code"])
+        self.assertEqual(F.review(self.t, F.MAX_TRIES), "pass - code, tests")  # last round: approver's gate 8
+        self.assertNotIn("delta", self.prompts["code"])  # nothing changed since: a full look
+
+    def test_a_new_spec_or_a_persons_feedback_means_a_full_round(self):
+        self.seats = {"code": "pass", "tests": "pass"}
+        F.review(self.t, 1)
+        self.commit()
+        with mock.patch.object(F, "agent", return_value=None):
+            F.run_stage(self.t, "02_spec", 1)
+        F.review(self.t, 1)
+        self.assertNotIn("delta", self.prompts["code"])
+        self.commit()
+        with mock.patch.object(F, "TASKS", self.t.parent):
+            for s in F.STAGES[:4]:
+                self.check(s, "pass")
+            F.feedback(self.t.name, "03_build", "use the other copy")
+        F.review(self.t, 1)
+        self.assertNotIn("delta", self.prompts["code"])
+
+    def test_a_moved_base_or_a_silent_seat_means_a_full_round(self):
+        self.seats = {"code": "pass", "tests": ""}  # tests wrote an empty report
+        F.review(self.t, 1)
+        self.commit()
+        self.seats["tests"] = "pass"
+        F.review(self.t, 1)
+        self.assertIn("delta round", self.prompts["code"])
+        self.assertNotIn("delta", self.prompts["tests"])
+        F.sh("git", "update-ref", "refs/remotes/origin/main", "HEAD", cwd=self.wt)  # main moved: a rebase
+        self.commit()
+        F.review(self.t, 1)
+        self.assertNotIn("delta", self.prompts["code"])
+
+    def test_blocking_wins_over_should(self):
+        self.seats = {"code": "pass - 1 should", "tests": "fail: 1 blocking"}
+        self.assertTrue(F.review(self.t, 1).startswith("fail: retry 03 - blocking findings from tests"))
 
 
 class ReleaseTest(Base):
@@ -218,6 +304,7 @@ class ParseTest(Base):
     def test_deps(self):
         self.assertEqual(F.deps("Fix it.\n\nDepends on: #12, #14 and #3"), ["12", "14", "3"])
         self.assertEqual(F.deps("No deps; see #9"), [])
+        self.assertEqual(F.deps("Depends on: #5\n\n#77 is related"), ["5"])
 
     def test_panel_always_has_code_and_drops_unknown_lenses(self):
         p = Path(self.tmp.name) / "panel.md"
@@ -225,6 +312,16 @@ class ParseTest(Base):
         self.assertEqual(F.read_panel(p), ["code", "security", "ui-ux"])
         p.write_text("nothing useful")
         self.assertEqual(F.read_panel(p), F.DEFAULT_PANEL)
+
+    def test_profile_reads_none_as_nothing_generated(self):
+        with mock.patch.object(F, "REPOS", Path(self.tmp.name)):
+            (Path(self.tmp.name) / "x.md").write_text("---\nrepo: me/x\ngenerated: none\nregenerate: none\n---\n")
+            self.assertEqual((F.profile("x")["generated"], F.profile("x")["regenerate"]), ([], None))
+
+    def test_models_are_aliases_so_the_latest_is_always_used(self):
+        files = [*F.LENSES.glob("*.md"), *(F.ROOT / ".claude/agents").glob("*.md")]
+        for f in files:  # a dated ID like claude-opus-5-5 pins a model; the alias moves with each release
+            self.assertIn(F.field(f.read_text(), "model"), {"opus", "sonnet", "haiku", "fable"}, f.name)
 
     def test_every_lens_names_a_model_and_when(self):
         for f in F.LENSES.glob("*.md"):
@@ -258,8 +355,11 @@ class RebaseAloneTest(Base):
     def setUp(self):
         super().setUp()
         root = Path(self.tmp.name)
-        trees, locks = root / "trees", root / "locks"
-        for name, value in (("TREES", trees), ("LOCKS", locks)):
+        trees, locks, repos = root / "trees", root / "locks", root / "repos"
+        repos.mkdir()
+        (repos / "site.md").write_text("---\nrepo: me/site\ndefault_branch: main\ngenerated: gen/*\n"
+                                       "regenerate: cat *.txt > gen/out.txt\n---\n")
+        for name, value in (("TREES", trees), ("LOCKS", locks), ("REPOS", repos)):
             p = mock.patch.object(F, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -309,6 +409,38 @@ class RebaseAloneTest(Base):
         self.assertEqual(self.pushed(), before)
         self.assertEqual(F.sh("git", "-C", self.wt, "rev-parse", "HEAD").strip(), before)
         self.assertEqual(F.sh("git", "-C", self.wt, "status", "--porcelain"), "")
+
+    def test_conflicts_only_in_generated_files_are_regenerated(self):
+        (self.wt / "gen").mkdir()
+        (self.wt / "gen" / "out.txt").write_text("task\n")
+        self.git(self.wt, "add", ".")
+        self.git(self.wt, "commit", "-qm", "task generates")
+        self.git(self.wt, "push", "-q", "origin", "HEAD:factory/7-a")
+        (self.other / "gen").mkdir()
+        self.main_moves("gen/out.txt", "main\n")
+        self.main_moves("c.txt", "main's c\n")
+        self.assertTrue(F.rebase_alone(self.t))
+        self.assertEqual((self.wt / "gen" / "out.txt").read_text(), "one\ntask\nmain's c\n")  # a, b, c on the new base
+        self.assertEqual(self.pushed(), F.sh("git", "-C", self.wt, "rev-parse", "HEAD").strip())
+        self.assertEqual(F.sh("git", "-C", self.wt, "status", "--porcelain"), "")
+
+    def test_a_generated_file_main_deleted_is_left_to_the_builder(self):
+        (self.wt / "gen").mkdir()
+        (self.other / "gen").mkdir()
+        (self.other / "gen" / "out.txt").write_text("v1\n")
+        self.git(self.other, "add", ".")
+        self.git(self.other, "commit", "-qm", "gen")
+        self.git(self.other, "push", "-q", "origin", "HEAD:main")
+        self.git(self.wt, "pull", "-q", "--rebase", "origin", "main")
+        (self.wt / "gen" / "out.txt").write_text("task\n")
+        self.git(self.wt, "commit", "-qam", "task regenerates")
+        self.git(self.wt, "push", "-qf", "origin", "HEAD:factory/7-a")
+        before = self.pushed()
+        self.git(self.other, "rm", "-q", "gen/out.txt")
+        self.git(self.other, "commit", "-qm", "drop gen")
+        self.git(self.other, "push", "-q", "origin", "HEAD:main")
+        self.assertFalse(F.rebase_alone(self.t))
+        self.assertEqual((self.pushed(), F.sh("git", "-C", self.wt, "status", "--porcelain")), (before, ""))
 
     def test_local_changes_are_left_alone(self):
         self.main_moves("c.txt", "main\n")

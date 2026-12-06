@@ -5,12 +5,12 @@ Every task runs the same six stages. `_tools/factory.py` is the conveyor: it pic
 ```
 GitHub issue labelled `factory`
   │
-  01_triage      factory-triage        worth doing?          pass │ reject │ human
+  01_triage      factory-triage        worth doing?          pass │ reject │ wait │ human
   02_spec        factory-spec          what done looks like  pass │ human
   03_build       factory-builder       change + proof + PR   pass │ retry 02 │ human
   04_preflight   factory-preflight     lint, build, CI green pass │ retry 03 │ human
   05_review      factory-orchestrator  picks the panel, then
-                 factory-reviewer ×n   one seat per lens     pass │ retry 03
+                 factory-reviewer ×n   one seat per lens     pass │ retry 03 (blocking or should)
   06_approve     factory-approver      the merge gate        merged │ retry 03/04 │ human
   │
 merged PR, issue closed
@@ -33,6 +33,7 @@ An issue labelled `factory:release` too (filed by `python3 _tools/factory.py rel
 - `fail: retry NN`: stage `NN` runs again with the reason in `history.md`; later stages rerun after it. A stage that runs three times without a pass stops for a person.
 - `fail: human`: the task stops. The issue gets `factory:needs-human` and a comment; macOS notifies; the dashboard lists it. A person merges or closes the PR on GitHub, or runs `feedback` or `reject`.
 - `reject` (triage only): the issue gets the reason and `factory:rejected`.
+- `wait - #N` (triage only): the issue now says `Depends on: #N`; the task is held until #N closes, then triaged again.
 
 ## Labels
 `factory` (take this), `factory:working`, `factory:needs-human`, `factory:rejected`. Removing `factory` pauses a task. `Depends on: #12` in an issue holds it until #12 is closed.

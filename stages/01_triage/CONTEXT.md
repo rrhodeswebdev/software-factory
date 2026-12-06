@@ -19,6 +19,7 @@ Do NOT load: other tasks, other stages' contracts, the whole repo. Search for wh
    - **Already done?** Search the worktree for the behavior. If it exists, `reject` and say where (`file:line`).
    - **Duplicate?** `gh issue list -R {repo} --state all --search "<key words>"`. A duplicate is rejected, naming the other issue.
    - **Clear?** Could a spec writer state what "done" looks like without guessing what the author wants? If not, `fail: human` with the one or two questions that would settle it.
+   - **Ready now?** If it can't be built until another open issue lands (it needs what that issue adds), it waits rather than stopping for a person. When the issue's author is the repo's owner (as in step 4), add `Depends on: #N` at the top of its body, keeping the rest untouched (`gh issue edit --body-file`), and write `wait - #N: <what it needs>`. The runner holds the task until #N closes, then triages it again. Someone else's issue: `fail: human` naming #N.
    - **Worth it?** Is the value plain and the risk proportionate? Is it this repo's job, per the profile?
    - **One PR?** Roughly under 400 changed lines and one concern. If bigger, split it yourself (step 4), unless where to cut is a product choice the issue doesn't settle: then `fail: human` with the proposed split, one line each.
 4. **Split**, only when the issue's author is the repo's owner (`gh issue view --json author` against `gh repo view --json owner`) and it splits into at most five parts; otherwise `fail: human` with the proposed split. Never file a part twice: before filing, find the parts already filed (`gh issue list -R {repo} --state all --search "Split from #<parent> in:body"`) and reuse them.
@@ -29,7 +30,7 @@ Do NOT load: other tasks, other stages' contracts, the whole repo. Search for wh
 
 ## Outputs
 - `tasks/{id}/01_triage/triage.md`: the answers to step 3 with evidence, the parts of the repo the task touches, size (small / medium / split), risks, and on a split each part and its issue.
-- `tasks/{id}/01_triage/check.md`: first line `pass`, `reject - <why>` or `fail: human - <question or split>`. The runner posts a reject's or a stop's reason on the issue.
+- `tasks/{id}/01_triage/check.md`: first line `pass`, `reject - <why>`, `wait - #N: <what it needs>` or `fail: human - <question or split>`. The runner posts a reject's or a stop's reason on the issue.
 - A handoff appended to `tasks/{id}/history.md`.
 
 ## Check
