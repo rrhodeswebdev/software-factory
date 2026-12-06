@@ -8,7 +8,6 @@ Reads tasks/ from disk on every request, so it never disagrees with `factory.py 
 """
 import http.server
 import json
-import os
 import re
 import sys
 import time
@@ -18,16 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import factory as F  # noqa: E402
 
 PAGE = Path(__file__).with_name("dashboard.html")
-
-
-def alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
 
 
 def tail(path, size=65536):
@@ -63,11 +52,7 @@ def task_info(t):
     st, stage, v = F.state(t)
     agents = []
     for f in sorted(t.glob("*/running*.json")):
-        try:
-            r = json.loads(f.read_text())
-        except (OSError, ValueError):
-            continue
-        if alive(r["pid"]):
+        if r := F.live(f):
             agents.append({"agent": r["agent"], "lens": r.get("lens"), "stage": f.parent.name,
                            "task": t.name, "started": r["started"], "doing": doing(f.parent / r["log"])})
     if agents and st == "todo":
@@ -87,7 +72,7 @@ def runner():
         r = json.loads(f.read_text())
     except (OSError, ValueError):
         return None
-    return {**r, "alive": alive(r["pid"])}
+    return {**r, "alive": F.still_running(r.get("pid"), "_tools/factory.py")}
 
 
 def snapshot():
