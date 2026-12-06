@@ -187,6 +187,27 @@ def deps(body):
 
 # ---- running agents ----
 
+def still_running(pid, needle):
+    """Whether `pid` is still the process we started: a dead process's pid is soon reused by an unrelated one."""
+    ps = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+    return needle in ps.stdout
+
+
+def live(marker):
+    """A running marker's contents while its agent still runs, else None: a runner that dies leaves its markers."""
+    try:
+        r = json.loads(marker.read_text())
+    except (OSError, ValueError):
+        return None
+    return r if still_running(r.get("pid"), f"--agent {r.get('agent')}") else None
+
+
+def clear_stale():
+    for f in TASKS.glob("*/*/running*.json"):
+        if not live(f):
+            f.unlink(missing_ok=True)
+
+
 def fingerprint():
     files = {}
     for g in GUARDED:
@@ -609,6 +630,7 @@ def cycle(pool, running, dirs, mode):
 
 
 def pull(dirs):
+    clear_stale()
     running = {}
     with cf.ThreadPoolExecutor(64) as pool:
         cycle(pool, running, dirs, "pull")
@@ -616,6 +638,7 @@ def pull(dirs):
 
 
 def watch(minutes):
+    clear_stale()
     running = {}
     with cf.ThreadPoolExecutor(64) as pool:
         while True:
@@ -702,8 +725,8 @@ def feedback(task, stage, notes):
 def status():
     for t in all_tasks():
         st, s, v = state(t)
-        live = " (agent running)" if any(t.glob("*/running*.json")) else ""
-        print(f"{t.name:28} {st:8} {s or '':13} {v[:90]}{live}")
+        busy = " (agent running)" if any(live(f) for f in t.glob("*/running*.json")) else ""
+        print(f"{t.name:28} {st:8} {s or '':13} {v[:90]}{busy}")
 
 
 def main(argv):

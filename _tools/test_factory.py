@@ -1,5 +1,6 @@
 """Tests for the runner's routing and the dashboard's reading of disk. Run: python3 -m unittest _tools/test_factory.py"""
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -340,13 +341,38 @@ class DashboardTest(Base):
             {"type": "user", "message": {"content": []}}]) + "\nnot json\n")
         self.assertEqual(D.doing(log), "Bash: bun run build")
 
+    def fake_agent(self, name):
+        """A process whose command line names the agent, as `claude --agent <name>` does."""
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "--agent", name])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p.pid
+
+    def marker(self, stage, name, pid):
+        (self.t / stage).mkdir(exist_ok=True)
+        f = self.t / stage / "running.json"
+        f.write_text(json.dumps({"agent": name, "pid": pid, "started": 0, "log": "agent.log"}))
+        return f
+
     def test_task_info_marks_live_agents_running(self):
         self.check("01_triage", "pass")
-        (self.t / "02_spec").mkdir()
-        (self.t / "02_spec" / "running.json").write_text(json.dumps(
-            {"agent": "factory-spec", "pid": __import__("os").getpid(), "started": 0, "log": "agent.log"}))
+        self.marker("02_spec", "factory-spec", self.fake_agent("factory-spec"))
         info = D.task_info(self.t)
         self.assertEqual((info["state"], info["agents"][0]["stage"]), ("running", "02_spec"))
+
+    def test_a_marker_whose_pid_was_reused_is_stale_and_cleared(self):
+        self.check("01_triage", "pass")
+        reused = self.marker("02_spec", "factory-spec", __import__("os").getpid())  # alive, but not that agent
+        self.assertIsNone(F.live(reused))
+        self.assertEqual(D.task_info(self.t)["agents"], [])
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        live = self.marker("03_build", "factory-builder", self.fake_agent("factory-builder"))
+        (self.t / "04_preflight").mkdir()
+        (self.t / "04_preflight" / "running.json").write_text(json.dumps({"agent": "factory-preflight", "pid": dead.pid}))
+        with mock.patch.object(F, "TASKS", self.t.parent):
+            F.clear_stale()
+        self.assertEqual(sorted(p.parent.name for p in self.t.glob("*/running*.json")), ["03_build"])
+        self.assertTrue(F.live(live))
 
 
 class RebaseAloneTest(Base):
