@@ -21,7 +21,7 @@ Do NOT load: the spec, review lenses, other tasks. You check readiness, not desi
 
 ## Outputs
 - `tasks/{id}/04_preflight/preflight.md`: the head SHA, one row per command (exit code, time), the diff scan, the CI result.
-- `tasks/{id}/04_preflight/check.md`: `pass - <sha>`, `fail: retry 03 - <command>: <first error>` (a conflict as `fail: retry 03 - rebase on {base}: conflicts in <files>`, or the scan hit), or `fail: human - <why>`.
+- `tasks/{id}/04_preflight/check.md`: `pass - <sha>` (with `; known failure on {base}: #N` when step 6 found one), `fail: retry 03 - <command>: <first error>` (a conflict as `fail: retry 03 - rebase on {base}: conflicts in <files>`, or the scan hit), or `fail: human - <why>`.
 - A handoff appended to `tasks/{id}/history.md`.
 
 ## Check

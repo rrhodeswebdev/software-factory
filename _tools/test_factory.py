@@ -162,7 +162,7 @@ class DriveTest(Base):
             self.assertEqual(F.drive(self.t, run), "wait - #5: needs its slots API")
         self.assertEqual((F.state(self.t)[:2], calls), (("todo", "01_triage"), ["01_triage"]))
         run, _ = self.fake({"01_triage": ["wait - #5: needs its slots API"]})
-        with mock.patch.object(F, "gh", return_value='{"body": "Book it."}'):  # no line: nothing would hold it
+        with mock.patch.object(F, "gh", return_value='{"body": "Depends on: #4\\n\\nBook it."}'):  # not #5
             self.assertTrue(F.drive(self.t, run).startswith("fail: human - triage said to wait"))
         self.assertEqual(F.state(self.t)[0], "human")
 
@@ -186,6 +186,7 @@ class ReviewTest(Base):
         self.wt.mkdir(parents=True)
         F.sh("git", "init", "-q", self.wt)
         self.commit()
+        F.sh("git", "update-ref", "refs/remotes/origin/main", "HEAD", cwd=self.wt)
         p = mock.patch.object(F, "TREES", trees)
         p.start()
         self.addCleanup(p.stop)
@@ -230,6 +231,19 @@ class ReviewTest(Base):
             for s in F.STAGES[:4]:
                 self.check(s, "pass")
             F.feedback(self.t.name, "03_build", "use the other copy")
+        F.review(self.t, 1)
+        self.assertNotIn("delta", self.prompts["code"])
+
+    def test_a_moved_base_or_a_silent_seat_means_a_full_round(self):
+        self.seats = {"code": "pass", "tests": ""}  # tests wrote an empty report
+        F.review(self.t, 1)
+        self.commit()
+        self.seats["tests"] = "pass"
+        F.review(self.t, 1)
+        self.assertIn("delta round", self.prompts["code"])
+        self.assertNotIn("delta", self.prompts["tests"])
+        F.sh("git", "update-ref", "refs/remotes/origin/main", "HEAD", cwd=self.wt)  # main moved: a rebase
+        self.commit()
         F.review(self.t, 1)
         self.assertNotIn("delta", self.prompts["code"])
 
@@ -290,6 +304,7 @@ class ParseTest(Base):
     def test_deps(self):
         self.assertEqual(F.deps("Fix it.\n\nDepends on: #12, #14 and #3"), ["12", "14", "3"])
         self.assertEqual(F.deps("No deps; see #9"), [])
+        self.assertEqual(F.deps("Depends on: #5\n\n#77 is related"), ["5"])
 
     def test_panel_always_has_code_and_drops_unknown_lenses(self):
         p = Path(self.tmp.name) / "panel.md"
@@ -408,6 +423,24 @@ class RebaseAloneTest(Base):
         self.assertEqual((self.wt / "gen" / "out.txt").read_text(), "one\ntask\nmain's c\n")  # a, b, c on the new base
         self.assertEqual(self.pushed(), F.sh("git", "-C", self.wt, "rev-parse", "HEAD").strip())
         self.assertEqual(F.sh("git", "-C", self.wt, "status", "--porcelain"), "")
+
+    def test_a_generated_file_main_deleted_is_left_to_the_builder(self):
+        (self.wt / "gen").mkdir()
+        (self.other / "gen").mkdir()
+        (self.other / "gen" / "out.txt").write_text("v1\n")
+        self.git(self.other, "add", ".")
+        self.git(self.other, "commit", "-qm", "gen")
+        self.git(self.other, "push", "-q", "origin", "HEAD:main")
+        self.git(self.wt, "pull", "-q", "--rebase", "origin", "main")
+        (self.wt / "gen" / "out.txt").write_text("task\n")
+        self.git(self.wt, "commit", "-qam", "task regenerates")
+        self.git(self.wt, "push", "-qf", "origin", "HEAD:factory/7-a")
+        before = self.pushed()
+        self.git(self.other, "rm", "-q", "gen/out.txt")
+        self.git(self.other, "commit", "-qm", "drop gen")
+        self.git(self.other, "push", "-q", "origin", "HEAD:main")
+        self.assertFalse(F.rebase_alone(self.t))
+        self.assertEqual((self.pushed(), F.sh("git", "-C", self.wt, "status", "--porcelain")), (before, ""))
 
     def test_local_changes_are_left_alone(self):
         self.main_moves("c.txt", "main\n")

@@ -28,12 +28,12 @@ Run from the worktree root. Write `none` when the repo has none; agents never in
 - required checks: {names, or "none"}
 
 ## Protected paths
-A PR that touches one always goes to a person. Workflows, env files and secrets are always protected; add the repo's own.
+A PR that touches one goes to a person, unless `## Pre-approved` lists the path. Workflows, env files and secrets are always protected; add the repo's own.
 - `.github/workflows/*`
 - `.env*`
 
 ## Pre-approved
-The owner's standing approval for protected paths and gate item 11 changes (authentication, data migrations), so their tasks don't stop for a person each time. A `security` seat still sits and must pass. Only the owner fills this; never payments, deletes of user data, secrets or `.env*`.
+The owner's standing approval, as paths: a change whose files are all under these, protected paths or gate item 11 kinds (authentication, data migrations), doesn't stop for a person. A `security` seat still sits and must pass. Only the owner fills this; never payments, deletes of user data, secrets or `.env*`.
 - none
 
 ## Release

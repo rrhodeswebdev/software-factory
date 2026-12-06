@@ -181,7 +181,7 @@ def back_to(v, i, order=STAGES):
 
 def deps(body):
     """Issue numbers named after `Depends on`, e.g. `Depends on #12, #14`."""
-    m = re.search(r"depends on:?\s*((?:#\d+[\s,]*(?:and\s+)?)+)", body or "", re.I)
+    m = re.search(r"depends on:?[ \t]*((?:#\d+[ \t,]*(?:and[ \t]+)?)+)", body or "", re.I)  # this line only
     return re.findall(r"#(\d+)", m[1]) if m else []
 
 
@@ -262,10 +262,15 @@ def review(t, attempt):
     out = t / "05_review"
     for f in out.glob("*.md"):  # last round's findings were read by the builder already
         f.unlink()
-    # "<sha> <lens>...": what the last round saw, so a seat that sat then reviews only what changed since
+    # "<head> <merge base> <lens>...": what the last round saw, so a seat that sat then reviews only what changed since.
+    # A moved base can change what unchanged task code does, so a rebase means a full round.
     seen = out / "reviewed.txt"
     prev = seen.read_text().split() if seen.exists() else []
-    head = subprocess.run(["git", "-C", TREES / t.name, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+    def rev(*a):
+        return subprocess.run(["git", "-C", TREES / t.name, *a], capture_output=True, text=True).stdout.strip()
+    head, base = rev("rev-parse", "HEAD"), rev("merge-base", "HEAD", f"origin/{meta(t)['base']}")
+    delta = len(prev) > 2 and head and prev[0] != head and prev[1] == base
     err = agent(t, "05_review", "factory-orchestrator",
                 prompt(t, "05_review", attempt, "You are the orchestrator: do ## Panel only."), out / "panel.log")
     if err:
@@ -275,20 +280,19 @@ def review(t, attempt):
 
     def seat(lens):
         model = field((LENSES / f"{lens}.md").read_text(), "model")
-        delta = (f" Your lens reviewed this PR at {prev[0]} last round: a delta round."
-                 if prev and head and prev[0] != head and lens in prev[1:] else "")
+        note = f" Your lens reviewed this PR at {prev[0]} last round: a delta round." if delta and lens in prev[2:] else ""
         return agent(t, "05_review", "factory-reviewer",
                      prompt(t, "05_review", attempt, f"You are the `{lens}` seat: do ## Seat with "
-                            f"stages/05_review/lenses/{lens}.md and write 05_review/{lens}.md.{delta}"),
+                            f"stages/05_review/lenses/{lens}.md and write 05_review/{lens}.md.{note}"),
                      out / f"{lens}.log", model=model, tag=lens)
 
     with cf.ThreadPoolExecutor(len(panel)) as pool:
         errs = [e for e in pool.map(seat, panel) if e]
     if errs:
         return errs[0]
-    if head:
-        seen.write_text(" ".join([head, *panel]) + "\n")
     first = {lens: first_line(out / f"{lens}.md") for lens in panel}
+    if head and base:  # a seat that wrote nothing reviewed nothing: it gets a full round next time
+        seen.write_text(" ".join([head, base, *[lens for lens in panel if first[lens]]]) + "\n")
     if missing := [lens for lens in panel if not (out / f"{lens}.md").exists()]:
         v = f"fail: human - seats wrote no findings: {', '.join(missing)}"
     elif blocking := [lens for lens in panel if not first[lens].startswith("pass")]:
@@ -357,7 +361,8 @@ def hold(t, v):
     """Triage found the task needs another issue first. sync() holds it until that closes, then triage runs again."""
     m = meta(t)
     body = json.loads(gh("issue", "view", m["issue"], "-R", m["repo"], "--json", "body"))["body"]
-    if not deps(body):  # without the line nothing holds it, and every pull would triage it again
+    waited = re.match(r"wait - #(\d+)", v)
+    if not waited or waited[1] not in deps(body):  # nothing would hold it, and every pull would triage it again
         return stop(t, "01_triage", f"fail: human - triage said to wait but the issue has no `Depends on:` line: {v}")
     try_gh("issue", "edit", m["issue"], "-R", m["repo"], "--remove-label", WORKING)
     return v
@@ -426,14 +431,19 @@ def rebase_alone(t):
             git("rebase", "--abort")
             return False
     if regen:  # the task's side of a generated file was built on the old base: build it again on the new one
+        run = subprocess.Popen(p["regenerate"], shell=True, cwd=wt, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, start_new_session=True)
         try:
-            ok = subprocess.run(p["regenerate"], shell=True, cwd=wt, capture_output=True, timeout=900).returncode == 0
-        except subprocess.TimeoutExpired:
+            ok = run.wait(timeout=900) == 0
+        except subprocess.TimeoutExpired:  # kill its children too, so nothing writes into the worktree after rollback
+            os.killpg(run.pid, 9)
+            run.wait()
             ok = False
-        git("add", "-A", "--", *p["generated"])
-        if not ok or (git("diff", "--cached", "--quiet").returncode
-                              and git("commit", "-qm", "chore: regenerate generated files after rebase").returncode):
+        if (not ok or git("add", "-A", "--", *p["generated"]).returncode  # a glob matching nothing fails the whole add
+                or (git("diff", "--cached", "--quiet").returncode
+                    and git("commit", "-qm", "chore: regenerate generated files after rebase").returncode)):
             git("reset", "--hard", head)
+            git("clean", "-fdq")  # the worktree was clean before: anything untracked is regenerate's
             return False
     new = git("rev-parse", "HEAD").stdout.strip()
     if new == head or git("push", f"--force-with-lease={m['branch']}:{head}", "origin", f"HEAD:{m['branch']}").returncode:
@@ -451,6 +461,9 @@ def theirs_on_generated(git, globs):
     while True:
         files = git("diff", "--name-only", "--diff-filter=U").stdout.split()
         if not files or not all(any(fnmatch.fnmatch(f, g) for g in globs) for f in files):
+            return False
+        sides = {tuple(ln.split("\t")[0].split()[2:] + [ln.split("\t")[1]]) for ln in git("ls-files", "-u", "--", *files).stdout.splitlines()}
+        if any({("2", f), ("3", f)} - sides for f in files):  # one side deleted it: whether it should exist isn't git's call
             return False
         # in a rebase, "theirs" is the task's commit being replayed; a side that deleted the file has none to take
         if git("checkout", "--theirs", "--", *files).returncode or git("add", "--", *files).returncode:

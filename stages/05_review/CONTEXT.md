@@ -22,7 +22,7 @@ For `factory-orchestrator`.
 
 ## Seat
 For `factory-reviewer`, one lens each.
-1. Read your lens file, `spec.md`, `build.md`, then the full diff and the code it connects to (callers, tests, config). In a **delta round** (your prompt says your lens reviewed this PR at `<sha>`), everything up to `<sha>` was reviewed through your lens already: review what changed since, `git range-diff $(git merge-base <sha> origin/{base})..<sha> origin/{base}..HEAD`, and the code each changed hunk connects to, with the same care as a full round. If `git cat-file -e <sha>` fails, do a full round.
+1. Read your lens file, `spec.md`, `build.md`, then the full diff and the code it connects to (callers, tests, config). In a **delta round** (your prompt says your lens reviewed this PR at `<sha>`), on the same base, so everything up to `<sha>` was reviewed through your lens already: review what changed since, `git range-diff $(git merge-base <sha> origin/{base})..<sha> origin/{base}..HEAD`, and the code each changed hunk connects to, with the same care as a full round. If `git cat-file -e <sha>` fails, do a full round.
 2. If an earlier round's findings appear in `history.md` or `build.md` `## Findings answered`, check each fix landed and each dispute holds.
 3. Report only what you can show: `file:line`, what goes wrong, the input or scenario that triggers it, and the fix. No style preferences the repo's linter doesn't enforce; no "consider" without a concrete failure.
 4. Rate each: **blocking** (wrong, unsafe or breaks an AC/INV: must fix before merge), **should** (a real cost, fix now unless disputed), **note** (worth knowing, no action). A `should` the builder already disputed in `## Findings answered` that still doesn't convince you stays in your findings marked `(disputed)`, and the approver judges it: it doesn't count below.
@@ -31,7 +31,7 @@ For `factory-reviewer`, one lens each.
 ## Outputs
 - `tasks/{id}/05_review/panel.md` (orchestrator), `tasks/{id}/05_review/<lens>.md` (each seat)
 - `tasks/{id}/05_review/check.md`, written by the runner: `pass - <seats>`, `fail: retry 03 - blocking findings from <seats>` or `fail: retry 03 - should findings from <seats> to fix or dispute`
-- `tasks/{id}/05_review/reviewed.txt`, written by the runner: the head SHA and the seats of the last round, so the next round's seats review only what changed since
+- `tasks/{id}/05_review/reviewed.txt`, written by the runner: the head SHA, its merge base and the seats that reported in the last round, so on the same base the next round's seats review only what changed since; a moved base means a full round
 
 ## Check
 The runner reads each seat's first line: any `fail`, or any counted `should` before the third round, sends the task back to 03 with the findings, so the builder answers them before an approver looks; three rounds without a clean panel stop it for a person. The approver reads every finding again before merging.
