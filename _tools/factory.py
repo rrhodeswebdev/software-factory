@@ -363,7 +363,7 @@ def hold(t, v):
     body = json.loads(gh("issue", "view", m["issue"], "-R", m["repo"], "--json", "body"))["body"]
     waited = re.match(r"wait - #(\d+)", v)
     if not waited or waited[1] not in deps(body):  # nothing would hold it, and every pull would triage it again
-        return stop(t, "01_triage", f"fail: human - triage said to wait but the issue has no `Depends on:` line: {v}")
+        return stop(t, "01_triage", f"fail: human - triage said to wait but the issue's `Depends on:` line doesn't name it: {v}")
     try_gh("issue", "edit", m["issue"], "-R", m["repo"], "--remove-label", WORKING)
     return v
 
@@ -436,7 +436,10 @@ def rebase_alone(t):
         try:
             ok = run.wait(timeout=900) == 0
         except subprocess.TimeoutExpired:  # kill its children too, so nothing writes into the worktree after rollback
-            os.killpg(run.pid, 9)
+            try:
+                os.killpg(run.pid, 9)
+            except ProcessLookupError:  # it ended on its own just now
+                pass
             run.wait()
             ok = False
         if (not ok or git("add", "-A", "--", *p["generated"]).returncode  # a glob matching nothing fails the whole add
@@ -462,10 +465,11 @@ def theirs_on_generated(git, globs):
         files = git("diff", "--name-only", "--diff-filter=U").stdout.split()
         if not files or not all(any(fnmatch.fnmatch(f, g) for g in globs) for f in files):
             return False
-        sides = {tuple(ln.split("\t")[0].split()[2:] + [ln.split("\t")[1]]) for ln in git("ls-files", "-u", "--", *files).stdout.splitlines()}
-        if any({("2", f), ("3", f)} - sides for f in files):  # one side deleted it: whether it should exist isn't git's call
+        # "<mode> <sha> <stage>\t<path>"; a path missing stage 2 or 3 was deleted on one side: whether it should exist isn't git's call
+        sides = {(ln.split()[2], ln.split("\t", 1)[1]) for ln in git("ls-files", "-u", "--", *files).stdout.splitlines()}
+        if any({("2", f), ("3", f)} - sides for f in files):
             return False
-        # in a rebase, "theirs" is the task's commit being replayed; a side that deleted the file has none to take
+        # in a rebase, "theirs" is the task's commit being replayed
         if git("checkout", "--theirs", "--", *files).returncode or git("add", "--", *files).returncode:
             return False
         if not git("-c", "core.editor=true", "rebase", "--continue").returncode:
