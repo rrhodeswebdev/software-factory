@@ -94,12 +94,14 @@ def meta(t):
 
 def profile(dir_):
     text = (REPOS / f"{dir_}.md").read_text()
-    regen = field(text, "regenerate")
+    regen, mig, mig_gen = (field(text, k) for k in ("regenerate", "migrations", "migrations_generate"))
     return {"repo": field(text, "repo"), "base": field(text, "default_branch"),
             "release": field(text, "release_branch") or "none",
             "head": field(text, "release_head") or "release/{version}",
             "generated": [g for g in (field(text, "generated") or "").split() if g != "none"],
-            "regenerate": regen if regen and regen != "none" else None}
+            "regenerate": regen if regen and regen != "none" else None,
+            "migrations": mig if mig and mig != "none" else None,
+            "migrations_generate": mig_gen if mig_gen and mig_gen != "none" else None}
 
 
 def stages(t):
@@ -429,9 +431,10 @@ def worktree(t):
 
 
 def rebase_alone(t):
-    """Rebase the task's pushed branch onto its base and push it, when git needs no help or every conflict is in
-    a file the profile's `regenerate` command rebuilds. False, with nothing changed, on any other conflict, a
-    failed regenerate, local changes, or a worktree that isn't the pushed head."""
+    """Rebase the task's pushed branch onto its base and push it, when git needs no help, or every conflict is in
+    a file the profile's `regenerate` command rebuilds or in its Drizzle migration metadata (the base took the
+    task's migration number). False, with nothing changed, on any other conflict, a failed regenerate, local
+    changes, or a worktree that isn't the pushed head."""
     wt, m = TREES / t.name, meta(t)
     if not wt.exists():
         return False
@@ -444,57 +447,98 @@ def rebase_alone(t):
     head = git("rev-parse", "HEAD").stdout.strip()
     if git("status", "--porcelain").stdout.strip() or head != git("rev-parse", f"origin/{m['branch']}").stdout.strip():
         return False
-    regen = False
+    p, kinds = profile(m["dir"]), set()
     if git("rebase", f"origin/{m['base']}").returncode:
-        p = profile(m["dir"])
-        regen = bool(p["generated"] and p["regenerate"]) and theirs_on_generated(git, p["generated"])
-        if not regen:
+        generated = p["generated"] if p["regenerate"] else []
+        migration_meta = [f"{p['migrations']}/meta/*"] if p["migrations"] and p["migrations_generate"] else []
+        kinds = resolve_rebase(git, generated, migration_meta)
+        if kinds is None:
             git("rebase", "--abort")
             return False
-    if regen:  # the task's side of a generated file was built on the old base: build it again on the new one
-        run = subprocess.Popen(p["regenerate"], shell=True, cwd=wt, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, start_new_session=True)
-        try:
-            ok = run.wait(timeout=900) == 0
-        except subprocess.TimeoutExpired:  # kill its children too, so nothing writes into the worktree after rollback
-            try:
-                os.killpg(run.pid, 9)
-            except ProcessLookupError:  # it ended on its own just now
-                pass
-            run.wait()
-            ok = False
-        if (not ok or git("add", "-A", "--", *p["generated"]).returncode  # a glob matching nothing fails the whole add
-                or (git("diff", "--cached", "--quiet").returncode
-                    and git("commit", "-qm", "chore: regenerate generated files after rebase").returncode)):
-            git("reset", "--hard", head)
-            git("clean", "-fdq")  # the worktree was clean before: anything untracked is regenerate's
-            return False
+    ok = True
+    if "migrations" in kinds:
+        ok = renumber_migration(git, wt, m["base"], p["migrations"], p["migrations_generate"])
+    if ok and "generated" in kinds:  # the task's side of a generated file was built on the old base: build it again
+        ok = (run_quiet(p["regenerate"], wt)
+              and not git("add", "-A", "--", *p["generated"]).returncode  # a glob matching nothing fails the whole add
+              and not (git("diff", "--cached", "--quiet").returncode
+                       and git("commit", "-qm", "chore: regenerate generated files after rebase").returncode))
+    if not ok:
+        git("reset", "--hard", head)
+        git("clean", "-fdq")  # the worktree was clean before: anything untracked is a generator's
+        return False
     new = git("rev-parse", "HEAD").stdout.strip()
     if new == head or git("push", f"--force-with-lease={m['branch']}:{head}", "origin", f"HEAD:{m['branch']}").returncode:
         git("reset", "--hard", head)
         return False
-    log(t, f"runner rebased {m['branch']} on origin/{m['base']} "
-           f"{'regenerating conflicted generated files' if regen else 'with no conflicts'} ({head[:7]} -> {new[:7]}); "
-           f"build skipped, preflight proves the new head")
+    how = " and ".join(w for k, w in (("migrations", "renumbering its migration"),
+                                      ("generated", "regenerating conflicted generated files")) if k in kinds)
+    log(t, f"runner rebased {m['branch']} on origin/{m['base']} {how or 'with no conflicts'} "
+           f"({head[:7]} -> {new[:7]}); build skipped, preflight proves the new head")
     return True
 
 
-def theirs_on_generated(git, globs):
-    """Mid-rebase: while every conflicted file is a generated one, keep the task's side and go on.
-    False at the first conflict outside them; the caller aborts."""
+def run_quiet(cmd, cwd):
+    """True when the shell command exits 0 within 15 minutes; on a timeout its children are killed too, so nothing
+    writes into the worktree after the caller rolls back."""
+    run = subprocess.Popen(cmd, shell=True, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        return run.wait(timeout=900) == 0
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(run.pid, 9)
+        except ProcessLookupError:  # it ended on its own just now
+            pass
+        run.wait()
+        return False
+
+
+def resolve_rebase(git, generated, migration_meta):
+    """Mid-rebase: while every conflicted file is a generated one or migration metadata, keep the task's side of
+    the first (rebuilt later) and the base's side of the second (the task's migration is regenerated on top), and
+    go on. The kinds resolved ({"generated", "migrations"}, maybe empty), or None at any other conflict."""
+    kinds = set()
     while True:
         files = git("diff", "--name-only", "--diff-filter=U").stdout.split()
-        if not files or not all(any(fnmatch.fnmatch(f, g) for g in globs) for f in files):
-            return False
+        if not files:
+            return None
+        gen = [f for f in files if any(fnmatch.fnmatch(f, g) for g in generated)]
+        mig = [f for f in files if f not in gen and any(fnmatch.fnmatch(f, g) for g in migration_meta)]
+        if len(gen) + len(mig) != len(files):
+            return None
         # "<mode> <sha> <stage>\t<path>"; a path missing stage 2 or 3 was deleted on one side: whether it should exist isn't git's call
         sides = {(ln.split()[2], ln.split("\t", 1)[1]) for ln in git("ls-files", "-u", "--", *files).stdout.splitlines()}
         if any({("2", f), ("3", f)} - sides for f in files):
-            return False
-        # in a rebase, "theirs" is the task's commit being replayed
-        if git("checkout", "--theirs", "--", *files).returncode or git("add", "--", *files).returncode:
-            return False
-        if not git("-c", "core.editor=true", "rebase", "--continue").returncode:
-            return True
+            return None
+        # in a rebase, "ours" is the base being rebased onto and "theirs" the task's commit being replayed
+        for side, group, kind in (("--theirs", gen, "generated"), ("--ours", mig, "migrations")):
+            if group:
+                if git("checkout", side, "--", *group).returncode or git("add", "--", *group).returncode:
+                    return None
+                kinds.add(kind)
+        if not git("-c", "core.editor=true", "rebase", "--continue").returncode:  # a commit left empty is dropped
+            return kinds
+
+
+def renumber_migration(git, wt, base, folder, generate):
+    """After a rebase that kept the base's migration metadata, the task's migration is a .sql file the journal
+    doesn't list, under a number the base may have taken. Delete it, let `generate` write it again under the
+    next free number, and put back the hand-written statements appended after the generated ones. False when
+    the regenerated SQL isn't the start of the old file: the schema changed under it, so the builder looks."""
+    added = git("diff", "--name-only", "--diff-filter=A", f"origin/{base}", "HEAD", "--", f"{folder}/*.sql").stdout.split()
+    if len(added) != 1:  # shortcut: one migration per task, the repo's rule; a task with more goes to the builder
+        return False
+    old = (wt / added[0]).read_text()
+    if git("rm", "-q", "--", added[0]).returncode or not run_quiet(generate, wt):
+        return False
+    new = git("ls-files", "--others", "--exclude-standard", "--", f"{folder}/*.sql").stdout.split()
+    regenerated = (wt / new[0]).read_text() if len(new) == 1 else ""
+    if not regenerated.strip() or not old.startswith(regenerated):
+        return False
+    (wt / new[0]).write_text(old)  # the regenerated statements plus the hand-written tail, unchanged
+    return (not git("add", "-A", "--", folder).returncode
+            and not git("commit", "-qm", "chore: renumber migration after rebase").returncode)
 
 
 def remove_worktree(t):
