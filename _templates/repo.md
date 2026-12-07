@@ -7,10 +7,12 @@ release_branch: none
 release_head: release/{version}
 generated: none
 regenerate: none
+migrations: none
+migrations_generate: none
 ---
 # {dir} - repo profile
 
-Everything the factory's agents need to build, check and merge in this repo. The file name is the repo's folder beside the factory (`../{dir}`). The frontmatter is read by `_tools/factory.py`: `default_branch` is where PRs go, `merge_method` is `squash`, `merge` or `rebase`, and `auto_merge: false` makes the approver always ask a person. `release_branch` is where a release PR goes (production, e.g. `main`); `none` means the factory never releases this repo. `release_head` is the release PR's branch name. `generated` lists globs of committed generated files (e.g. `packages/api-client/*`) and `regenerate` the command that rebuilds them: when a rebase conflicts only in those, the runner keeps the task's side, regenerates and pushes without a builder run. Leave both `none` if the repo commits nothing generated.
+Everything the factory's agents need to build, check and merge in this repo. The file name is the repo's folder beside the factory (`../{dir}`). The frontmatter is read by `_tools/factory.py`: `default_branch` is where PRs go, `merge_method` is `squash`, `merge` or `rebase`, and `auto_merge: false` makes the approver always ask a person. `release_branch` is where a release PR goes (production, e.g. `main`); `none` means the factory never releases this repo. `release_head` is the release PR's branch name. `generated` lists globs of committed generated files (e.g. `packages/api-client/*`) and `regenerate` the command that rebuilds them: when a rebase conflicts only in those, the runner keeps the task's side, regenerates and pushes without a builder run. Leave both `none` if the repo commits nothing generated. `migrations` is a Drizzle migrations folder (`NNNN_name.sql` beside `meta/_journal.json` and snapshots) and `migrations_generate` the command that writes the next one (e.g. `bun run db:generate`): when a rebase conflicts in that `meta/` because the base took the task's migration number, the runner keeps the base's metadata, regenerates the task's one migration under the next number with its hand-written statements re-appended, and pushes without a builder run. Leave both `none` without Drizzle migrations.
 
 {One paragraph: what the repo is, its stack, and where its own agent guide lives (AGENTS.md, CLAUDE.md, CONTRIBUTING.md). Agents follow that guide inside the repo.}
 

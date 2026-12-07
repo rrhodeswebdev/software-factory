@@ -389,7 +389,7 @@ class RebaseAloneTest(Base):
             p = mock.patch.object(F, name, value)
             p.start()
             self.addCleanup(p.stop)
-        self.origin, self.wt, other = root / "origin.git", trees / "site-7", root / "other"
+        self.origin, self.wt, other, self.repos = root / "origin.git", trees / "site-7", root / "other", repos
 
         def git(cwd, *a):
             F.sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *a, cwd=cwd)
@@ -475,6 +475,50 @@ class RebaseAloneTest(Base):
         self.assertFalse(F.rebase_alone(self.t))
         self.assertEqual(self.pushed(), before)
         self.assertEqual((self.wt / "b.txt").read_text(), "unpushed\n")
+
+    # A stand-in for drizzle-kit generate: the next number after the last snapshot, a journal line and a snapshot.
+    DRIZZLE = ('n=$(ls db/meta/*_snapshot.json | wc -l | tr -d " "); f=$(printf %04d "$n"); '
+               'printf "{sql}" > "db/${{f}}_gen.sql"; echo "$f" >> db/meta/_journal.json; echo t > "db/meta/${{f}}_snapshot.json"')
+
+    def both_add_migration_1(self, sql="CREATE TABLE t;"):
+        """Base has migration 0000; the task adds 0001 (generated SQL plus a hand-written line); main takes 0001."""
+        (self.repos / "site.md").write_text("---\nrepo: me/site\ndefault_branch: main\ngenerated: gen/*\n"
+                                            "regenerate: cat *.txt > gen/out.txt\nmigrations: db\n"
+                                            f"migrations_generate: {self.DRIZZLE.format(sql=sql)}\n---\n")
+        (self.other / "db" / "meta").mkdir(parents=True)
+        (self.other / "db" / "0000_init.sql").write_text("CREATE TABLE a;")
+        (self.other / "db" / "meta" / "0000_snapshot.json").write_text("a\n")
+        self.main_moves("db/meta/_journal.json", "0000\n")
+        self.git(self.wt, "pull", "-q", "--rebase", "origin", "main")
+        self.task_sql = "CREATE TABLE t;--> statement-breakpoint\nALTER TABLE t FORCE ROW LEVEL SECURITY;\n"
+        (self.wt / "db" / "0001_task.sql").write_text(self.task_sql)
+        (self.wt / "db" / "meta" / "_journal.json").write_text("0000\n0001\n")
+        (self.wt / "db" / "meta" / "0001_snapshot.json").write_text("task\n")
+        self.git(self.wt, "add", ".")
+        self.git(self.wt, "commit", "-qm", "task migration")
+        self.git(self.wt, "push", "-qf", "origin", "HEAD:factory/7-a")
+        (self.other / "db" / "0001_main.sql").write_text("CREATE TABLE m;")
+        (self.other / "db" / "meta" / "0001_snapshot.json").write_text("main\n")
+        self.main_moves("db/meta/_journal.json", "0000\n0001\n")
+
+    def test_a_taken_migration_number_is_regenerated_with_its_hand_written_tail(self):
+        self.both_add_migration_1()
+        self.assertTrue(F.rebase_alone(self.t))
+        db = self.wt / "db"
+        self.assertEqual(sorted(f.name for f in db.glob("*.sql")), ["0000_init.sql", "0001_main.sql", "0002_gen.sql"])
+        self.assertEqual((db / "0002_gen.sql").read_text(), self.task_sql)
+        self.assertEqual((db / "meta" / "_journal.json").read_text(), "0000\n0001\n0002\n")
+        self.assertEqual((db / "meta" / "0001_snapshot.json").read_text(), "main\n")
+        self.assertEqual(self.pushed(), F.sh("git", "-C", self.wt, "rev-parse", "HEAD").strip())
+        self.assertEqual(F.sh("git", "-C", self.wt, "status", "--porcelain"), "")
+
+    def test_a_migration_that_regenerates_differently_is_left_to_the_builder(self):
+        self.both_add_migration_1(sql="CREATE TABLE other;")
+        before = self.pushed()
+        self.assertFalse(F.rebase_alone(self.t))
+        self.assertEqual(self.pushed(), before)
+        self.assertEqual(F.sh("git", "-C", self.wt, "rev-parse", "HEAD").strip(), before)
+        self.assertEqual(F.sh("git", "-C", self.wt, "status", "--porcelain"), "")
 
 
 if __name__ == "__main__":
